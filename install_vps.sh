@@ -202,7 +202,7 @@ fi
 
 echo "[1/7] Installing runtime dependencies..."
 apt-get update -y
-apt-get install -y ca-certificates curl openssl tar
+apt-get install -y ca-certificates curl openssl tar jq
 
 if ! command -v docker >/dev/null 2>&1; then
   curl -fsSL https://get.docker.com | sh
@@ -220,12 +220,123 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
+# BEGIN FIRST_INSTALL_PROVISIONING
+PROVISIONING_FILE=.bb-first-provisioning-v2
+PROVISIONING_RESTORE_REQUIRED=0
+PROVISIONING_REQUEST_ID=
+PROVISIONING_TENANT_CODE=
+
+local_docker_is_pristine() {
+  local target="$1" context volumes containers name project working hint
+  hint="$(basename -- "$target" | tr '[:upper:]' '[:lower:]')"
+  [[ -z "${DOCKER_HOST:-}" && -z "${DOCKER_CONTEXT:-}" ]] || return 1
+  context="$(docker context show 2>/dev/null)" && [[ "$context" == default ]] || return 1
+  volumes="$(docker volume ls --format '{{.Name}}|{{.Label "com.docker.compose.project"}}' 2>/dev/null)" || return 1
+  containers="$(docker container ls -a --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null)" || return 1
+  while IFS='|' read -r name project working; do
+    [[ -n "$name" ]] || continue
+    if [[ "$name" == bbexchange[-_]* || "$name" == brandbidding[-_]* ||
+          "$name" == "${hint}_"* || "$name" == "${hint}-"* ||
+          "$project" == "$hint" || "$project" == bbexchange || "$project" == brandbidding ||
+          "${working%/}" == "$target" ]]; then return 2; fi
+  done < <(printf '%s\n%s\n' "$volumes" "$containers")
+  return 0
+}
+
+provisioning_fingerprint() {
+  local digest
+  digest="$(printf '%s\n%s\n%s\n' "$2" "$1" "${CONTROL_PLANE_BASE_URL%/}" | openssl dgst -sha256 -r | cut -d ' ' -f 1)" || return 1
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$digest"
+}
+
+prepare_provisioning() {
+  local target parent fresh=0 machine fingerprint saved uuid code extra tmp
+  PROVISIONING_REQUEST_ID=; PROVISIONING_TENANT_CODE=; PROVISIONING_RESTORE_REQUIRED=0
+  target="$(realpath -m -- "$1")" || return 1
+  parent="$(dirname -- "$target")"
+  mkdir -p -- "$parent" || return 1
+  # Serialize the directory claim and durable marker. Release the parent lock before registration.
+  exec 7<"$parent" && flock -w 5 7 || return 1
+  if [[ ! -e "$target" && ! -L "$1" && -z "${TENANT_CODE:-}" && -z "${COMPOSE_PROJECT_NAME:-}" && -r /etc/machine-id ]] &&
+      local_docker_is_pristine "$target"; then
+    # Until the complete marker and directory are visible together, no registration may be sent.
+    read -r machine </etc/machine-id && [[ "$machine" =~ ^[0-9a-f]{32}$ ]] || return 1
+    read -r uuid </proc/sys/kernel/random/uuid || return 1
+    code="bb-$(openssl rand -hex 12)" || return 1
+    fingerprint="$(provisioning_fingerprint "$target" "$machine")" || return 1
+    tmp="$(mktemp -d "$parent/.bb-install-stage.XXXXXXXX")" || return 1
+    (umask 077; printf '%s %s %s\n' "$uuid" "$code" "$fingerprint" >"$tmp/$PROVISIONING_FILE") || return 1
+    mv -T -n -- "$tmp" "$target" || return 1
+    # Under no circumstances replace a target another process created.
+    if [[ -d "$tmp" ]]; then rm -f -- "$tmp/$PROVISIONING_FILE"; rmdir -- "$tmp"; return 1; fi
+    fresh=1
+  fi
+  mkdir -p -- "$target" && cd -P -- "$target" || return 1
+  if [[ -e .env.prod || -L .env.prod ]] ||
+      [[ "$fresh" != 1 && ! -e "$PROVISIONING_FILE" && ! -L "$PROVISIONING_FILE" ]]; then
+    # An orphaned application volume or deployment is not a clean install. Never mint a replacement identity.
+    if [[ ! -e .env.prod && ! -L .env.prod ]]; then
+      if [[ -e deploy/docker-compose.image.yml || -e apps/backend/data || -e scripts/update_image.sh ]]; then
+        PROVISIONING_RESTORE_REQUIRED=1
+      elif local_docker_is_pristine "$target"; then :
+      elif [[ "$?" == 2 ]]; then PROVISIONING_RESTORE_REQUIRED=1; fi
+    fi
+    exec 7<&-; return 0
+  fi
+  if ! local_docker_is_pristine "$target" || [[ ! -r /etc/machine-id ]]; then
+    exec 7<&-
+    if [[ "$fresh" == 1 && ! -e "$PROVISIONING_FILE" ]]; then return 0; fi
+    echo '[install] Cannot verify the pending registration; recover the existing configuration.' >&2; return 1
+  fi
+  read -r machine </etc/machine-id || return 1
+  [[ "$machine" =~ ^[0-9a-f]{32}$ ]] || return 1
+  fingerprint="$(provisioning_fingerprint "$target" "$machine")" || return 1
+  [[ -f "$PROVISIONING_FILE" && ! -L "$PROVISIONING_FILE" &&
+      "$(stat -c '%u' "$PROVISIONING_FILE")" == "$EUID" && "$(stat -c '%a' "$PROVISIONING_FILE")" == 600 ]] || return 1
+  read -r uuid code saved extra <"$PROVISIONING_FILE" || return 1
+  if [[ -n "$extra" || ! "$uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-4[[:xdigit:]]{3}-[89abAB][[:xdigit:]]{3}-[[:xdigit:]]{12}$ ||
+        ! "$code" =~ ^bb-[0-9a-f]{24}$ || "$fingerprint" != "$saved" ||
+        ( -n "${TENANT_CODE:-}" && "$TENANT_CODE" != "$code" ) ]]; then
+    echo '[install] Registration identity does not match this installation; recover its configuration.' >&2; return 1
+  fi
+  PROVISIONING_REQUEST_ID="$uuid"; PROVISIONING_TENANT_CODE="$code"; exec 7<&-
+}
+
+provisioning_register_payload() {
+  jq -cn --arg n "$1" --arg c "$PROVISIONING_TENANT_CODE" --arg id "$PROVISIONING_REQUEST_ID" \
+    '{tenantName:$n,tenantCode:$c,provisioning:{protocol:2,requestId:$id}}'
+}
+
+register_fresh_provisioning() (
+  set -eu
+  local base="$1" key="$2" host="$3" reply status confirmed payload
+  [[ -n "$PROVISIONING_REQUEST_ID" && -n "$PROVISIONING_TENANT_CODE" ]] || return 1
+  payload="$(provisioning_register_payload "${host:0:90}")" || return 1
+  umask 077
+  reply="$(mktemp)" || return 1
+  trap 'rm -f -- "$reply"' EXIT
+  # Do not follow redirects or treat an HTTP conflict as proof of ownership.
+  status="$(curl -sS --max-time 15 -o "$reply" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -H "X-Control-Plane-Key: $key" -d "$payload" "${base%/}/api/internal/tenant/register")" || status=
+  case "$status" in 200|201) ;; *) echo '[install] Registration was not confirmed. Retry on this host with the same directory.' >&2; return 1;; esac
+  confirmed="$(jq -er '.item.tenantCode | select(type=="string")' "$reply" 2>/dev/null)" || return 1
+  [[ "$confirmed" == "$PROVISIONING_TENANT_CODE" ]] || { echo '[install] Registration identity mismatch; configuration was not written.' >&2; return 1; }
+  printf '%s\n' "$confirmed"
+)
+# END FIRST_INSTALL_PROVISIONING
+
 echo "[2/7] Preparing deployment directory..."
+command -v flock >/dev/null || { echo "[install] flock is required";exit 34; }
+prepare_provisioning "${INSTALL_DIR}"
+if [[ "$PROVISIONING_RESTORE_REQUIRED" == 1 ]]; then
+  echo "[install] Existing application data found without its configuration. Restore the original .env.prod; no new tenant identity was generated." >&2; exit 38
+fi
 mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/apps/backend/data" "${INSTALL_DIR}/apps/backend/sql/migrations"
 cd "${INSTALL_DIR}"
 command -v flock >/dev/null || { echo "[install] flock is required";exit 34; }
 exec 8>"${INSTALL_DIR}/.bb-update.lock"
 flock -w 5 8 || { echo "[install] another install/update is running";exit 34; }
+if [[ -e .env.prod || -L .env.prod ]]; then echo "[install] Configuration exists; use the existing updater."; exit 35; fi
 
 echo "[3/7] Writing compose and helper scripts..."
 cat > deploy/docker-compose.image.yml <<'EOF'
@@ -1504,8 +1615,15 @@ BBAUTO_TTY_WAIT_RUNTIME_READY_SH_20261103
 chmod +x scripts/wait_runtime_ready.sh scripts/db_migrate.sh scripts/db_backup.sh scripts/update_image.sh scripts/rollback_image.sh
 
 if [[ ! -f ".env.prod" ]]; then
-  TENANT_CODE_VALUE="tenant-$(openssl rand -hex 6)"
-  cat > .env.prod <<EOF
+  if [[ -n "$PROVISIONING_REQUEST_ID" ]]; then
+    TENANT_CODE_VALUE="$(register_fresh_provisioning "$CONTROL_PLANE_BASE_URL" "$CONTROL_PLANE_SHARED_KEY" "$(hostname)")" || exit 37
+  else
+    TENANT_CODE_VALUE="tenant-$(openssl rand -hex 6)"
+  fi
+  # Make the completed configuration visible atomically; never replace a recovered identity.
+  env_tmp="$(mktemp ./.bb-install-env.XXXXXXXX)"
+  trap 'rm -f -- "$env_tmp"' EXIT
+  cat > "$env_tmp" <<EOF
 POSTGRES_USER=bb
 POSTGRES_PASSWORD=$(openssl rand -hex 16)
 POSTGRES_DB=bbexchange
@@ -1543,6 +1661,8 @@ SELF_UPDATE_IMAGE_CHANNEL_URL=
 SELF_UPDATE_HELPER_IMAGE=docker:27-cli
 SELF_UPDATE_INSTALLER_RAW_BASE=https://raw.githubusercontent.com/wd9337812/bbexchange-installer/main
 EOF
+  ln -- "$env_tmp" .env.prod || { echo "[install] Cannot safely create the configuration."; exit 35; }
+  rm -f -- "$env_tmp"; trap - EXIT
 fi
 
 ensure_env_var() {
