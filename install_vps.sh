@@ -378,6 +378,7 @@ services:
       - PORT=3000
       - TZ=${TZ:-Asia/Shanghai}
       - APP_TIMEZONE=${APP_TIMEZONE:-Asia/Shanghai}
+      - AFFILIATE_COMMISSION_CURRENCY_V2=${AFFILIATE_COMMISSION_CURRENCY_V2:-1}
       - GOOGLE_ADS_API_VERSION=${GOOGLE_ADS_API_VERSION:-v25}
       - REDIS_URL=redis://redis:6379
       - STORAGE_MODE=${STORAGE_MODE:-postgres}
@@ -425,6 +426,7 @@ services:
       - NODE_ENV=${NODE_ENV:-production}
       - TZ=${TZ:-Asia/Shanghai}
       - APP_TIMEZONE=${APP_TIMEZONE:-Asia/Shanghai}
+      - AFFILIATE_COMMISSION_CURRENCY_V2=${AFFILIATE_COMMISSION_CURRENCY_V2:-1}
       - REDIS_URL=redis://redis:6379
       - STORAGE_MODE=${STORAGE_MODE:-postgres}
       - DATABASE_URL=postgres://${POSTGRES_USER:-bb}:${POSTGRES_PASSWORD:-bb_change_me}@postgres:5432/${POSTGRES_DB:-bbexchange}
