@@ -33,6 +33,7 @@ services:
       - "${CONTROL_PLANE_DNS_HOST:-license.invalid}:${CONTROL_PLANE_DNS_IP:-127.0.0.1}"
     environment:
       - NODE_ENV=${NODE_ENV:-production}
+      - AFFILIATE_UNIFIED_SYNC_ENABLED=${AFFILIATE_UNIFIED_SYNC_ENABLED:-1}
       - PORT=3000
       - TZ=${TZ:-Asia/Shanghai}
       - APP_TIMEZONE=${APP_TIMEZONE:-Asia/Shanghai}
@@ -82,6 +83,7 @@ services:
       - "${CONTROL_PLANE_DNS_HOST:-license.invalid}:${CONTROL_PLANE_DNS_IP:-127.0.0.1}"
     environment:
       - NODE_ENV=${NODE_ENV:-production}
+      - AFFILIATE_UNIFIED_SYNC_ENABLED=${AFFILIATE_UNIFIED_SYNC_ENABLED:-1}
       - TZ=${TZ:-Asia/Shanghai}
       - APP_TIMEZONE=${APP_TIMEZONE:-Asia/Shanghai}
       - REDIS_URL=redis://redis:6379
