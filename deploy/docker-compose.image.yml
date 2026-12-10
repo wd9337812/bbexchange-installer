@@ -34,6 +34,7 @@ services:
     environment:
       - NODE_ENV=${NODE_ENV:-production}
       - AFFILIATE_UNIFIED_SYNC_ENABLED=${AFFILIATE_UNIFIED_SYNC_ENABLED:-1}
+      - AFFILIATE_COMMISSION_CURRENCY_V2=${AFFILIATE_COMMISSION_CURRENCY_V2:-1}
       - PORT=3000
       - TZ=${TZ:-Asia/Shanghai}
       - APP_TIMEZONE=${APP_TIMEZONE:-Asia/Shanghai}
@@ -84,6 +85,7 @@ services:
     environment:
       - NODE_ENV=${NODE_ENV:-production}
       - AFFILIATE_UNIFIED_SYNC_ENABLED=${AFFILIATE_UNIFIED_SYNC_ENABLED:-1}
+      - AFFILIATE_COMMISSION_CURRENCY_V2=${AFFILIATE_COMMISSION_CURRENCY_V2:-1}
       - TZ=${TZ:-Asia/Shanghai}
       - APP_TIMEZONE=${APP_TIMEZONE:-Asia/Shanghai}
       - REDIS_URL=redis://redis:6379
