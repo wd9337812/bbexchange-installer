@@ -27,8 +27,19 @@ if printf '%s\n' "$SERVICES" | grep -qx "postgres_btcpay"; then
   HAS_BTCPAY_POSTGRES=true
 fi
 
-mkdir -p "$BACKUP_ROOT/postgres" "$BACKUP_ROOT/files"
+# BBX_UPGRADE_PAIRS_V1. No wildcard deletion in the shared user backup directory.
 TS="$(date +%Y%m%d_%H%M%S)"
+PAIR_ROOT=
+if [ "${BBX_UPGRADE_BACKUP:-0}" = 1 ] || [ "$COMPOSE_FILE" = "deploy/docker-compose.image.yml" ]; then
+  umask 077
+  case "$KEEP_COUNT" in ''|*[!0-9]*|0*) echo 'invalid backup retention';exit 1;; esac
+  PAIR_ROOT="$BACKUP_ROOT/upgrade"
+  [ ! -L "$BACKUP_ROOT" ] && [ ! -L "$PAIR_ROOT" ] || exit 1
+  mkdir -p "$PAIR_ROOT"
+  STAGE="$(mktemp -d "$PAIR_ROOT/.pending_${TS}_XXXXXX")"
+  BACKUP_ROOT="$STAGE"
+fi
+mkdir -p "$BACKUP_ROOT/postgres" "$BACKUP_ROOT/files"
 
 sql_escape_literal() {
   printf "%s" "$1" | sed "s/'/''/g"
@@ -109,17 +120,42 @@ fi
 echo "db_backup: file snapshot..."
 tar -czf "$BACKUP_ROOT/files/data_${TS}.tar.gz" \
   --exclude='apps/backend/data/backups' \
-  apps/backend/data >/dev/null 2>&1 || true
-
-trim_keep() {
-  dir="$1"
-  pattern="$2"
-  ls -1t "$dir"/$pattern 2>/dev/null | awk "NR>${KEEP_COUNT}" | while read -r x; do
-    rm -f "$x"
+  --exclude="$BACKUP_ROOT" \
+  apps/backend/data
+if [ -n "$PAIR_ROOT" ]; then
+  [ "${STORAGE_MODE:-postgres}" = postgres ] || { echo 'file-only backup retained without rotation';exit 0; }
+  tar -tzf "$STAGE/files/data_${TS}.tar.gz" >/dev/null
+  docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" exec -T "$POSTGRES_SERVICE" \
+    pg_restore --list < "$STAGE/postgres/pg_${TS}.dump" >/dev/null
+  (cd "$STAGE" && printf '%s\n' "${IMAGE_TAG:-unknown}" > version &&
+    sha256sum "postgres/pg_${TS}.dump" "files/data_${TS}.tar.gz" version > SHA256SUMS && sha256sum -c SHA256SUMS)
+  [ ! -e "$PAIR_ROOT/$TS" ] || exit 1
+  mv "$STAGE" "$PAIR_ROOT/$TS"
+  # Only rotate our own complete, verified pairs. An existing backup can be pinned with KEEP.
+  count=0
+  for stamp in $(find "$PAIR_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | grep -E '^[0-9]{8}_[0-9]{6}$' | sort -r); do
+    dir="$PAIR_ROOT/$stamp"
+    [ -f "$dir/SHA256SUMS" ] && [ ! -L "$dir" ] && [ ! -L "$dir/postgres" ] && [ ! -L "$dir/files" ] || continue
+    [ -s "$dir/postgres/pg_${stamp}.dump" ] && [ -s "$dir/files/data_${stamp}.tar.gz" ] || continue
+    [ ! -L "$dir/version" ] && [ ! -L "$dir/SHA256SUMS" ] && [ ! -L "$dir/postgres/pg_${stamp}.dump" ] && [ ! -L "$dir/files/data_${stamp}.tar.gz" ] || continue
+    if [ "$count" -lt "$KEEP_COUNT" ]; then
+      count=$((count+1))
+      continue
+    fi
+    count=$((count+1))
+    [ "$count" -gt "$KEEP_COUNT" ] && [ "$stamp" != "$TS" ] && [ ! -e "$dir/KEEP" ] && [ ! -e "$dir/RESTORING" ] || continue
+    [ ! -e "$dir/postgres/btcpay_${stamp}.dump" ] || continue
+    version=$(cat "$dir/version" 2>/dev/null || true)
+    echo "$version" | grep -Eq '^sha-[0-9a-f]{10,40}$' || continue
+    protected=false
+    for ptr in current_verified_image_tag previous_verified_image_tag last_good_image_tag update_attempt; do
+      path="apps/backend/data/$ptr.txt"
+      if [ ! -s "$path" ] || ! grep -Eq '^sha-[0-9a-f]{10,40}$' "$path" || grep -Fxq "$version" "$path"; then protected=true; fi
+    done
+    [ "$protected" = false ] || continue
+    (cd "$dir" && sha256sum "postgres/pg_${stamp}.dump" "files/data_${stamp}.tar.gz" version | cmp -s - SHA256SUMS) || continue
+    rm -- "$dir/postgres/pg_${stamp}.dump" "$dir/files/data_${stamp}.tar.gz" "$dir/version" "$dir/SHA256SUMS"
+    rmdir "$dir/postgres" "$dir/files" "$dir" 2>/dev/null || true
   done
-}
-
-trim_keep "$BACKUP_ROOT/postgres" "pg_*.dump"
-trim_keep "$BACKUP_ROOT/files" "data_*.tar.gz"
-
+fi
 echo "db_backup: done"

@@ -158,6 +158,7 @@ require_control_plane_for_user_mode() {
 
   if [[ -z "${tenant_code}" ]]; then
     host_hint="$(safe_tenant_name "$(hostname 2>/dev/null || echo tenant)")"
+  # Checkout/bootstrap and in-place update cannot assert fresh deployment provenance.
     body="$(curl -sS -m 15 -X POST "${cp_url%/}/api/internal/tenant/register" \
       -H "Content-Type: application/json" \
       -H "X-Control-Plane-Key: ${cp_key}" \
@@ -236,6 +237,9 @@ check_path_capacity() {
     inode_free_percent=100
   fi
   echo "[preflight] ${label}: free=$((avail_kb / 1024 / 1024))GB inode_free=${inode_free_percent}%"
+  if (( avail_kb < 20*1024*1024 )) || df -Pk "$path" | awk 'NR==2 {exit !($5+0 >= 80)}'; then
+    echo "[preflight] WARNING: capacity low on $label. Review disk report before another upgrade."
+  fi
   if [[ "${avail_kb}" -lt "${required_kb}" ]]; then
     echo "[preflight] insufficient disk on ${label}"
     return 1
@@ -262,6 +266,18 @@ run_preflight_upgrade() {
 
   check_path_capacity "/" "${required_kb}" "${REQUIRED_FREE_INODE_PERCENT}" "rootfs(/)" || risk=1
   check_path_capacity "${docker_root}" "${required_kb}" "${REQUIRED_FREE_INODE_PERCENT}" "docker(${docker_root})" || risk=1
+  local data_root="${REPO_DIR}/apps/backend/data" backup_kb active_kb extra_kb
+  if [[ -d "$data_root" ]]; then
+    backup_kb=$(find "$data_root/backups" -name 'pg_*.dump' -type f -printf '%s\n' 2>/dev/null | awk '$1>m{m=$1}END{print int(m/1024)}' || true)
+    active_kb=$(du -sk --exclude=backups "$data_root" | awk '{print $1}')
+    extra_kb=$(( ( ${backup_kb:-0} + ${active_kb:-0} ) * 3 / 2 + 524288 ))
+    # Reserve room for both compressed downloads and unpacked layers in addition to the snapshot.
+    if [[ $(stat -c %d "$docker_root") == "$(stat -c %d "$data_root")" ]]; then
+      extra_kb=$((extra_kb + required_kb))
+    fi
+    echo "[preflight] backup and image space estimate: $extra_kb KiB"
+    check_path_capacity "$data_root" "$extra_kb" "$REQUIRED_FREE_INODE_PERCENT" data || risk=1
+  fi
   if [[ "${risk}" -eq 0 ]]; then
     echo "[preflight] capacity check passed."
     return 0
@@ -278,19 +294,8 @@ run_preflight_upgrade() {
   fi
 
   echo "[preflight] insufficient capacity; refusing host-wide cleanup. Free disk space explicitly before retrying."
-  docker system df || true
-  df -h / "${docker_root}" 2>/dev/null || true
-  df -ih / "${docker_root}" 2>/dev/null || true
+  return 32
 
-  risk=0
-  check_path_capacity "/" "${required_kb}" "${REQUIRED_FREE_INODE_PERCENT}" "rootfs(/)" || risk=1
-  check_path_capacity "${docker_root}" "${required_kb}" "${REQUIRED_FREE_INODE_PERCENT}" "docker(${docker_root})" || risk=1
-  if [[ "${risk}" -ne 0 ]]; then
-    echo "[preflight] still insufficient after cleanup."
-    return 32
-  fi
-  echo "[preflight] capacity recovered."
-  return 0
 }
 
 ensure_env_var() {
@@ -371,6 +376,7 @@ self_update_ops_assets() {
   fetch_one "scripts/recover_upgrade_read_locks.sh"
   fetch_one "scripts/wait_runtime_ready.sh"
   fetch_one "scripts/db_backup.sh"
+  fetch_one "scripts/bbx_storage.py"
   fetch_one "scripts/rollback_image.sh"
   fetch_one "scripts/update_image.sh"
   fetch_one "scripts/configure_runtime_resources.sh"
@@ -522,7 +528,11 @@ run_bounded_phase() {
     return "$code"
   fi
 }
+grep -q BBX_UPGRADE_PAIRS_V1 scripts/db_backup.sh || { echo '[backup] isolated backup helper missing; retry the installer download';exit 1; }
+export BBX_UPGRADE_BACKUP=1
 run_bounded_phase backup "${DB_BACKUP_TIMEOUT_SEC:-1800}" bash scripts/db_backup.sh "${COMPOSE_FILE}" "${ENV_FILE}"
+pull_root="$(docker info --format '{{.DockerRootDir}}')"
+check_path_capacity "$pull_root" "$((REQUIRED_FREE_GB * 1024 * 1024))" "$REQUIRED_FREE_INODE_PERCENT" 'post-backup Docker storage' || exit 1
 if [[ -f scripts/configure_runtime_resources.sh ]]; then
   bash scripts/configure_runtime_resources.sh "${ENV_FILE}"
 fi
@@ -579,7 +589,24 @@ fi
 
 echo "[update] restart services"
 SERVICES_SWITCHED=true
-IMAGE_TAG="${TARGET_TAG}" docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --force-recreate api worker caddy
+# Preserve custom logging drivers and limits. Only override existing uncapped json-file application services.
+log_args=()
+log_override="${REPO_DIR}/deploy/.bb-rotate.yml"
+if [[ "${COMPOSE_FILE}" == deploy/docker-compose.image.yml ]] && ! grep -Eq '^[[:space:]]*logging:' "$COMPOSE_FILE"; then
+  for svc in api worker; do
+    driver="$(docker inspect -f '{{.HostConfig.LogConfig.Type}}:{{len .HostConfig.LogConfig.Config}}' "bbexchange-$svc" 2>/dev/null || true)"
+    if [[ "$driver" == 'json-file:0' || ( "$driver" == 'json-file:2' && "$(docker inspect -f '{{index .HostConfig.LogConfig.Config "max-size"}}:{{index .HostConfig.LogConfig.Config "max-file"}}' "bbexchange-$svc" 2>/dev/null || true)" == '20m:5' ) ]]; then
+      if (( ${#log_args[@]} == 0 )); then
+        log_override=$(mktemp "${REPO_DIR}/deploy/.bb-rotate.XXXXXX")
+        echo 'services:' > "$log_override"
+        log_args=(-f "$log_override")
+      fi
+      printf '  %s:\n    logging:\n      driver: json-file\n      options: {max-size: "20m", max-file: "5"}\n' "$svc" >> "$log_override"
+    fi
+  done
+fi
+IMAGE_TAG="${TARGET_TAG}" docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" "${log_args[@]}" up -d --force-recreate api worker caddy
+if (( ${#log_args[@]} )); then rm -- "$log_override";fi
 
 echo "[update] waiting for database and Worker readiness"
 if ! bash scripts/wait_runtime_ready.sh;then
@@ -615,3 +642,7 @@ api_digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${API_IMAGE_RE
 worker_digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${WORKER_IMAGE_REF}" 2>/dev/null || true)"
 echo "[summary] api image id=${after_api_id} started_at=${api_started} digest=${api_digest:-unknown}"
 echo "[summary] worker image id=${after_worker_id} started_at=${worker_started} digest=${worker_digest:-unknown}"
+if [[ "${BBX_AUTO_RETIRE:-0}" == 1 && -f scripts/bbx_storage.py ]]; then
+  flock -u 9
+  BBX_AUTO_RETIRE=1 python3 scripts/bbx_storage.py after-ready "$TARGET_TAG" || echo '[storage] skipped; inspect with preview'
+fi
